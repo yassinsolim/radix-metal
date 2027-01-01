@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Shaders, tests, GPU parity
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile shaders for macOS and iOS (-Werror)
+        run: bash Scripts/build-metallib.sh
+      - name: Build
+        run: |
+          swift build -Xswiftc -warnings-as-errors
+          swift build -c release -Xswiftc -warnings-as-errors
+      - name: Test
+        env:
+          RADIX_REQUIRE_GPU: "1"
+          RADIX_METALLIB: ${{ github.workspace }}/build/metallib/RadixMetal-macosx.metallib
+          MTL_DEBUG_LAYER: "1"
+        run: swift test -Xswiftc -warnings-as-errors
+      - name: GPU parity, kernels compiled at run time
+        run: |
+          set -o pipefail
+          .build/release/radix-metal-cli verify --require-gpu | tee verify-source.txt
+      # A new seed on every run widens the inputs covered; the output names it.
+      - name: GPU parity, precompiled metallib
+        run: |
+          set -o pipefail
+          .build/release/radix-metal-cli verify --require-gpu --seed "$GITHUB_RUN_ID" \
+            --metallib build/metallib/RadixMetal-macosx.metallib | tee verify-metallib.txt
+      # Timings of a virtual GPU mean nothing, so they are not shown.
+      - name: Check that the benchmark runs
+        run: .build/release/radix-metal-cli bench --count 1048576 --trials 3 > /dev/null
+      - name: Write the job summary
+        if: always()
+        run: |
+          {
+            echo "## GPU parity"
+            echo '```'; cat verify-source.txt verify-metallib.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: metallib
+          path: build/metallib/*.metallib
+
+  app:
+    name: macOS and iOS app
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate the Xcode project
+        run: |
+          which xcodegen || brew install xcodegen
+          xcodegen generate
+      - name: Build for macOS
+        run: |
+          set -o pipefail
+          xcodebuild build -project RadixMetal.xcodeproj -scheme RadixMetalApp_macOS -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO | xcbeautify
+      - name: Build for iOS
+        run: |
+          set -o pipefail
+          xcodebuild build -project RadixMetal.xcodeproj -scheme RadixMetalApp_iOS -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath DerivedData CODE_SIGNING_ALLOWED=NO | xcbeautify
+      - name: Launch the macOS app
+        run: |
+          mkdir -p screenshots
+          open "DerivedData/Build/Products/Release/Radix Metal.app"
+          sleep 10
+          pgrep -x "Radix Metal"
+          screencapture -x screenshots/mac.png
+      - name: UI tests in the iOS simulator
+        run: |
+          set -o pipefail
+          device=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPhone 16"))][0].udid')
+          xcrun simctl bootstatus "$device" -b
+          xcodebuild test -project RadixMetal.xcodeproj -scheme RadixMetalApp_iOS -destination "id=$device" \
+            -derivedDataPath DerivedData -resultBundlePath ui-tests.xcresult CODE_SIGN_IDENTITY=- ARCHS=arm64 | xcbeautify
+      - name: Export the screenshots
+        if: always()
+        run: xcrun xcresulttool export attachments --path ui-tests.xcresult --output-path screenshots
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots
+          path: screenshots
